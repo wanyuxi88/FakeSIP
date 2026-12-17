@@ -68,7 +68,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            FAKESIP_VERSION=0.9.1
+            VERSION=0.9.1
+            OPENWRT_TAG=24.10.2
           cache-from: type=gha
           cache-to: type=gha,mode=max
           # attestation 会让 manifest 多出附属清单，NAS 上常见的旧版 docker

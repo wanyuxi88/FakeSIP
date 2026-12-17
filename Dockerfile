@@ -1,63 +1,113 @@
 # syntax=docker/dockerfile:1
 
-# ============================================================
-# 构建阶段
-# 直接编译本仓库内的官方 FakeSIP 源码（fork 的 master 对应上游 tag 0.9.1 / d4440ae）。
-# 用同一 Alpine 版本编译和运行，musl 下链接的 libnetfilter_queue 等库运行阶段都齐全。
-# ============================================================
-FROM alpine:3.23 AS build
-
-ARG FAKESIP_VERSION=0.9.1
-
-RUN apk add --no-cache \
-        build-base \
-        libnetfilter_queue-dev \
-        libnfnetlink-dev \
-        libmnl-dev
-
-WORKDIR /src
-
-COPY Makefile ./
-COPY include ./include
-COPY src ./src
-
-RUN make -j"$(nproc)" VERSION="${FAKESIP_VERSION}"
-
-# ============================================================
-# 运行阶段
-# 关键修复：官方/第三方 Alpine 镜像默认只带 nft 版 iptables
-# （/usr/sbin/iptables -> xtables-nft-multi）。群晖 DSM 7 的内核 4.4
-# 没有 nf_tables 模块，-z 调用 iptables 时会报：
+# 参考官方 FakeHTTP-Docker 的构建方式：
+#   https://github.com/MikeWang000000/FakeHTTP-Docker/blob/master/Dockerfile
+# 即：OpenWrt rootfs + iptables-zz-legacy（传统 ip_tables 后端）+ 官方 Release 预编译静态二进制，
+# 最终 FROM scratch 只保留 /sysroot。
+#
+# 为什么不用第三方 0exi/fakesip：它基于 Alpine，只有 nft 版 iptables，
+# 在群晖 DSM 7（内核 4.4，无 nf_tables）上会报
 #   iptables v1.8.11 (nf_tables): Could not fetch rule set generation id: Invalid argument
-# 因此这里安装 iptables-legacy，并把 iptables/ip6tables 等指向 legacy 版本。
-# ============================================================
-FROM alpine:3.23
+# OpenWrt 的 iptables-zz-legacy 是纯 legacy 后端，和同机正常运行的 FakeHTTP 容器同源。
+#
+# 官方 Release 的 fakesip 是 musl 静态链接（无 PT_INTERP/PT_DYNAMIC），
+# 所以运行阶段不需要再装 libnetfilter_queue / libnfnetlink / libmnl。
 
-ARG FAKESIP_VERSION=0.9.1
+ARG OPENWRT_TAG=24.10.2
+ARG VERSION=0.9.1
 
-LABEL org.opencontainers.image.title="FakeSIP" \
-      org.opencontainers.image.description="Disguise your UDP traffic as SIP protocol to evade DPI detection, using Netfilter Queue (NFQUEUE)." \
-      org.opencontainers.image.version="${FAKESIP_VERSION}" \
-      org.opencontainers.image.source="https://github.com/wanyuxi88/FakeSIP" \
-      org.opencontainers.image.url="https://github.com/MikeWang000000/FakeSIP" \
-      org.opencontainers.image.licenses="GPL-3.0"
+# amd64：openwrt/rootfs 的 x86-64 标签，manifest 平台就是 linux/amd64
+FROM --platform=linux/amd64 openwrt/rootfs:x86-64-${OPENWRT_TAG} AS rootfs-amd64
 
-RUN apk add --no-cache \
-        iptables-legacy \
-        libnetfilter_queue \
-        libnfnetlink \
-        libmnl \
-        tzdata \
-    && ln -sf /usr/sbin/iptables-legacy /usr/sbin/iptables \
-    && ln -sf /usr/sbin/ip6tables-legacy /usr/sbin/ip6tables \
-    && ln -sf /usr/sbin/iptables-legacy-save /usr/sbin/iptables-save \
-    && ln -sf /usr/sbin/iptables-legacy-restore /usr/sbin/iptables-restore
+# arm64：openwrt/rootfs 的 aarch64_generic 标签在 manifest 里把平台写成
+# linux/aarch64_generic，buildx 按 linux/arm64 解析时匹配不上。
+# 这里用该标签（aarch64_generic-24.10.2）对应的 manifest digest 固定引用，
+# 并显式声明 --platform=linux/arm64，让 BuildKit 用 QEMU 执行 arm64 的 opkg/curl。
+FROM --platform=linux/arm64 openwrt/rootfs@sha256:398c1409ff4f1bb86a5ebe4d3d53a07eef3ad8d142045d3a79c52c2dc0e842d3 AS rootfs-arm64
 
-COPY --from=build /src/build/fakesip /usr/local/bin/fakesip
+FROM rootfs-${TARGETARCH} AS builder
 
-ENV TZ=Asia/Shanghai
+ARG TARGETARCH
+ARG VERSION
 
+RUN set -eux \
+ && SYSROOT="/sysroot" \
+ && mkdir -p /var/lock /var/run \
+ && opkg update \
+ && opkg install curl \
+ && core_url=$(grep " openwrt_core " /etc/opkg/distfeeds.conf | cut -d" " -f3) \
+ && libc_info=$(opkg info libc) \
+ && kern_info=$(opkg info kernel) \
+ && libc_ver=$(echo "$libc_info" | grep "^Version: " | cut -d" " -f2) \
+ && kern_ver=$(echo "$kern_info" | grep "^Version: " | cut -d" " -f2) \
+ && libc_arch=$(echo "$libc_info" | grep "^Architecture: " | cut -d" " -f2) \
+ && kern_arch=$(echo "$kern_info" | grep "^Architecture: " | cut -d" " -f2) \
+ && libc_pkg="$core_url/libc""_$libc_ver""_$libc_arch"".ipk" \
+ && kern_pkg="$core_url/kernel""_$kern_ver""_$kern_arch"".ipk" \
+ && mkdir -p \
+      "$SYSROOT/bin" \
+      "$SYSROOT/dev" \
+      "$SYSROOT/etc" \
+      "$SYSROOT/lib" \
+      "$SYSROOT/mnt" \
+      "$SYSROOT/proc" \
+      "$SYSROOT/root" \
+      "$SYSROOT/sbin" \
+      "$SYSROOT/sys" \
+      "$SYSROOT/usr" \
+      "$SYSROOT/tmp/lib" \
+      "$SYSROOT/tmp/lock" \
+      "$SYSROOT/tmp/log" \
+      "$SYSROOT/tmp/run" \
+      "$SYSROOT/tmp/tmp" \
+ && ln -s tmp "$SYSROOT/var" \
+ && ln -s /var/run "$SYSROOT/run" \
+ && { if [ -e /lib64 ]; then ln -s lib "$SYSROOT/lib64"; fi; } \
+ && cp -a \
+      /etc/fstab \
+      /etc/group \
+      /etc/hosts \
+      /etc/mtab \
+      /etc/opkg \
+      /etc/passwd \
+      /etc/shadow \
+      /etc/shells \
+      "$SYSROOT/etc" \
+ && opkg --offline-root "$SYSROOT" update \
+ && opkg --offline-root "$SYSROOT" install \
+      "$libc_pkg" \
+      "$kern_pkg" \
+      busybox \
+      ip6tables-zz-legacy \
+      iptables-zz-legacy \
+      iptables-mod-conntrack-extra \
+      iptables-mod-nfqueue \
+      nftables-nojson \
+ && case "$TARGETARCH" in \
+      amd64) REL=x86_64; SHA256=6ce77024df6ff24eaa211ca08b51a74dedf32aa21d02feb4b99a4565e49fa5b3 ;; \
+      arm64) REL=arm64;  SHA256=97a19fd9a19f40335369e54c72b401042d50b4a2c93025b1228a581a8a83d0ed ;; \
+      *) echo "unsupported TARGETARCH=$TARGETARCH" >&2; exit 1 ;; \
+    esac \
+ && cd /root \
+ && curl -Lfo "fakesip-linux-${REL}.tar.gz" \
+      "https://github.com/MikeWang000000/FakeSIP/releases/download/${VERSION}/fakesip-linux-${REL}.tar.gz" \
+ && echo "${SHA256}  fakesip-linux-${REL}.tar.gz" | sha256sum -c - \
+ && tar xzf "fakesip-linux-${REL}.tar.gz" \
+ && cp "fakesip-linux-${REL}/fakesip" "$SYSROOT/usr/sbin/fakesip" \
+ && chmod 755 "$SYSROOT/usr/sbin/fakesip" \
+ && rm -rf \
+      "$SYSROOT/etc/modules.d" \
+      "$SYSROOT/etc/modules-boot.d" \
+      "$SYSROOT/etc/opkg" \
+      "$SYSROOT/etc/sysctl.d" \
+      "$SYSROOT/lib/modules" \
+      "$SYSROOT/usr/lib/opkg"
+
+FROM scratch
+COPY --from=builder /sysroot /
+ENV HOME=/root
+ENV PATH=/usr/sbin:/usr/bin:/sbin:/bin
 # 默认等价于 compose 里的 command: [-z, -a]
-#（-z 用 iptables 命令，-a 作用于所有网卡；compose 里覆盖 command 时以 compose 为准）
-ENTRYPOINT ["fakesip"]
+#（-z 用 iptables 命令，-a 作用于所有网卡；compose 覆盖 command 时以 compose 为准）
+ENTRYPOINT ["/usr/sbin/fakesip"]
 CMD ["-z", "-a"]

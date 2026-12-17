@@ -1,12 +1,21 @@
-# Docker 镜像（amd64 + arm64，带 iptables-legacy 修复）
+# Docker 镜像（amd64 + arm64，OpenWrt rootfs + iptables-legacy）
 
-本仓库在官方 FakeSIP 源码（`master` 对应上游 tag `0.9.1` / `d4440ae`）基础上增加了多架构 Docker 镜像构建，自动发布到 GitHub Container Registry：
+本仓库在官方 FakeSIP 源码（`master` 对应上游 tag `0.9.1` / `d4440ae`）基础上增加了多架构 Docker 镜像，自动发布到 GitHub Container Registry：
 
 ```
 ghcr.io/wanyuxi88/fakesip:latest
 ```
 
-支持 `linux/amd64` 与 `linux/arm64`，同一 tag 下是 manifest list，docker 会按宿主架构自动选择。
+支持 `linux/amd64` 与 `linux/arm64`，同一 tag 下是 manifest list，docker 会按宿主架构自动选层。
+
+## 构建方式
+
+参考官方 [FakeHTTP-Docker](https://github.com/MikeWang000000/FakeHTTP-Docker) 的 Dockerfile：
+
+1. 基础层使用 `openwrt/rootfs`（24.10.2）：amd64 用 `x86-64-24.10.2` 标签，arm64 用 `aarch64_generic-24.10.2` 对应的 manifest digest（其 manifest 平台字段是 `linux/aarch64_generic`，需显式 `--platform=linux/arm64` 才能让 buildx 匹配）；
+2. 用 opkg 在独立 sysroot 里装入 `libc`、`kernel`、`busybox`、`iptables-zz-legacy`、`ip6tables-zz-legacy`、`iptables-mod-conntrack-extra`、`iptables-mod-nfqueue`、`nftables-nojson`；
+3. 下载官方 Release 的 `fakesip-linux-{x86_64,arm64}.tar.gz`（0.9.1，带 sha256 校验），把静态二进制放进 `/usr/sbin/fakesip`；
+4. 最终 `FROM scratch`，只保留 `/sysroot`。
 
 ## 为什么不用现成镜像
 
@@ -16,14 +25,11 @@ ghcr.io/wanyuxi88/fakesip:latest
 iptables v1.8.11 (nf_tables): Could not fetch rule set generation id: Invalid argument
 ```
 
-然后退出并无限重启。本镜像做了两处修正：
-
-1. 运行阶段安装 `iptables-legacy`，把 `/usr/sbin/iptables`、`ip6tables`、`iptables-save`、`iptables-restore` 软链到对应的 `*-legacy` 版本；
-2. 默认 `CMD` 为 `-z -a`（`-z` 使用 iptables 命令、`-a` 作用于所有网卡），无需在 compose 里重复写也能按预期启动。
+然后退出并无限重启。本镜像的 `iptables` 来自 OpenWrt 的 `iptables-zz-legacy`，是纯 legacy 后端，与同机正常运行的 FakeHTTP 容器一致；默认 `CMD` 为 `-z -a`（`-z` 使用 iptables 命令、`-a` 作用于所有网卡）。
 
 ## 群晖 Container Manager 使用
 
-`docker-compose.yml` 示例（Container Manager → 项目 → 新增，或放到 `/volume1/docker/FakeSIP/docker-compose.yml`）：
+`docker-compose.yml` 示例（放到 `/volume1/docker/FakeSIP/docker-compose.yml`）：
 
 ```yaml
 services:
@@ -49,7 +55,7 @@ services:
 
 - 必须 `network_mode: host`，并具备 `CAP_NET_ADMIN` / `CAP_NET_RAW`（`privileged: true` 已包含）。
 - 若同时运行 FakeHTTP，两者各自建立 `FAKEHTTP_*` / `FAKESIP_*` mangle 链、使用不同的 NFQUEUE 编号，可共存；若出现异常可先停掉其中一个对比。
-- 更新镜像：`docker compose pull && docker compose up -d`。
+- 更新/切换镜像：`docker compose pull && docker compose up -d`（镜像变了需要重新创建容器，单 `restart` 不会拉新镜像）。
 
 ## 标签规则
 
@@ -64,7 +70,7 @@ services:
 ```bash
 docker buildx build \
   --platform linux/amd64,linux/arm64 \
-  --build-arg FAKESIP_VERSION=0.9.1 \
+  --build-arg VERSION=0.9.1 \
   -t ghcr.io/wanyuxi88/fakesip:latest \
   --push .
 ```
