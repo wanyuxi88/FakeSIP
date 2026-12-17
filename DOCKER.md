@@ -27,6 +27,24 @@ iptables v1.8.11 (nf_tables): Could not fetch rule set generation id: Invalid ar
 
 然后退出并无限重启。本镜像的 `iptables` 来自 OpenWrt 的 `iptables-zz-legacy`，是纯 legacy 后端，与同机正常运行的 FakeHTTP 容器一致；默认 `CMD` 为 `-z -a`（`-z` 使用 iptables 命令、`-a` 作用于所有网卡）。
 
+## 群晖 DSM 7 内核的额外限制（实测）
+
+换成本镜像后 iptables 建链已正常（`FAKESIP_S/D/R` 可创建），但 FakeSIP 0.9.1 的 iptables 规则里固定包含：
+
+```
+-A FAKESIP_R -p udp -m connbytes --connbytes 1:5 --connbytes-dir both --connbytes-mode packets \
+   -j NFQUEUE --queue-bypass --queue-num 513
+```
+
+群晖 DS220+（DSM 7.4.1，内核 4.4.302）的内核既没有 `nf_tables`，也没有 `xt_connbytes`（`/proc/net/ip_tables_matches` 里没有 `connbytes`，`/lib/modules` 里也无对应 `.ko`），因此会继续报：
+
+```
+Warning: Extension connbytes revision 0 not supported, missing kernel module?
+iptables: No chain/target/match by that name.
+```
+
+结论：在这类内核上 FakeSIP 无法直接运行，需要改用带 `xt_connbytes`/`nf_tables` 的主机（OpenWrt 路由器、较新的 Linux 主机），或自行补 `xt_connbytes` 内核模块 / 使用非官方补丁规则。
+
 ## 群晖 Container Manager 使用
 
 `docker-compose.yml` 示例（放到 `/volume1/docker/FakeSIP/docker-compose.yml`）：
