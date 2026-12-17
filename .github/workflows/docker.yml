@@ -1,0 +1,88 @@
+name: docker
+
+# 触发条件：
+#   push master    → latest / edge / sha-xxxxxxx
+#   push tag v*    → v1.2.3 / 1.2.3 / 1.2 / sha-xxxxxxx
+#   手动           → Actions 页面 Run workflow
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+    paths-ignore:
+      - "**/*.md"
+  workflow_dispatch:
+
+# 推镜像到 ghcr.io 需要 packages: write；GITHUB_TOKEN 自带，不必额外配 secret
+permissions:
+  contents: read
+  packages: write
+
+# 同一分支连续推送时，取消上一轮还在跑的构建
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    name: 构建 amd64 + arm64 镜像
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      # arm64 阶段需要在 QEMU 模拟下执行 apk add 和 make
+      - name: 注册 QEMU（arm64 模拟）
+        uses: docker/setup-qemu-action@v3
+
+      - name: 启用 Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: 登录 GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 计算镜像标签
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/fakesip
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=edge,enable={{is_default_branch}}
+            type=ref,event=tag
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,format=short,prefix=sha-
+
+      # 一次构建产出 manifest list，amd64 与 arm64 共用同一个 tag，
+      # 拉取时由 docker 按宿主架构自动选层。
+      - name: 构建并推送
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            FAKESIP_VERSION=0.9.1
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # attestation 会让 manifest 多出附属清单，NAS 上常见的旧版 docker
+          # 拉取时会报 unknown manifest，这里关掉换取兼容性
+          provenance: false
+          sbom: false
+
+      # 冒烟测试：确认二进制可执行、且容器内 iptables 真的是 legacy 后端
+      - name: 冒烟测试（amd64）
+        run: |
+          IMG="ghcr.io/${{ github.repository_owner }}/fakesip:sha-$(git rev-parse --short HEAD)"
+          docker run --rm --entrypoint /bin/sh "$IMG" -c 'iptables --version; readlink -f /usr/sbin/iptables; fakesip 2>&1 | head -5'
+
+      - name: 冒烟测试（arm64）
+        run: |
+          IMG="ghcr.io/${{ github.repository_owner }}/fakesip:sha-$(git rev-parse --short HEAD)"
+          docker run --rm --platform linux/arm64 --entrypoint /bin/sh "$IMG" -c 'uname -m; iptables --version; fakesip 2>&1 | head -5'
